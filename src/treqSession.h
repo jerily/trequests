@@ -33,6 +33,7 @@ struct treq_SessionType {
     int verify_status;
 
     treq_LinkedListType *requests;
+    treq_LinkedListType *websockets;
 };
 
 #ifdef __cplusplus

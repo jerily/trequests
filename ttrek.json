@@ -1,19 +1,21 @@
 {
   "name": "trequests",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "MIT",
-  "description": "HTTP and HTTPS client for Tcl using curl, with asynchronous body streaming.",
+  "description": "HTTP, HTTPS and WebSocket client for Tcl using libcurl, with asynchronous streaming.",
   "url": "https://github.com/jerily/trequests",
   "tags": [
     "tcl",
     "http",
     "https",
     "client",
-    "streaming"
+    "streaming",
+    "websocket"
   ],
   "scripts": {},
   "dependencies": {
-    "curl": "^8.7.1",
+    "curl": "^8.23.0",
+    "openssl": "^3.5.9",
     "tcl": ">=8.6.14"
   },
   "devDependencies": {},
@@ -21,7 +23,7 @@
     "default": [
       {
         "cmd": "download",
-        "url": "https://github.com/jerily/trequests/archive/refs/tags/v1.3.0.tar.gz"
+        "url": "https://github.com/jerily/trequests/archive/refs/tags/v1.4.0.tar.gz"
       },
       {
         "cmd": "unpack"

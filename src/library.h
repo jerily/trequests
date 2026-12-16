@@ -17,6 +17,11 @@
 static Tcl_Config const treq_pkgconfig[] = {
     { "package-version", XSTR(VERSION) },
     { "testing-mode",    TREQ_PKGCONFIG_TESTING_MODE },
+#ifdef TREQUESTS_HAS_CURL_WS
+    { "websockets",      "1" },
+#else
+    { "websockets",      "0" },
+#endif
     {NULL, NULL}
 };
 

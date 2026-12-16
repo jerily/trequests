@@ -126,6 +126,7 @@ typedef struct treq_SessionType treq_SessionType;
 typedef struct treq_PoolType treq_PoolType;
 typedef struct treq_RequestAuthType treq_RequestAuthType;
 
+Tcl_Obj *treq_MergeDicts(Tcl_Obj *dict1, Tcl_Obj *dict2, int case_insensitive);
 Tcl_Obj *treq_GenerateHeaderContentType(Tcl_Obj *data);
 Tcl_Obj *treq_GenerateHeaderAccept(Tcl_Obj *data);
 

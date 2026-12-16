@@ -7,6 +7,7 @@
 #include "treqSession.h"
 #include "treqRequest.h"
 #include "treqRequestAuth.h"
+#include "treqWebSocket.h"
 
 typedef struct ThreadSpecificData {
 
@@ -84,6 +85,10 @@ void treq_SessionFree(treq_SessionType *ses) {
     DBG2(printf("enter; ses: %p", (void *)ses));
 
     DBG2(printf("cleanup session requests"));
+
+#ifdef TREQUESTS_HAS_CURL_WS
+    treq_WebSocketSessionClear(ses);
+#endif
 
     treq_LinkedListFree(ses->requests) {
         DBG2(printf("cleanup request: %p", (void *)ses->requests->item));

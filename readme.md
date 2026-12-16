@@ -8,12 +8,13 @@
 
 # trequests
 
-TCL/C extension that provides an interface to the [libcurl](https://curl.se/libcurl/) C library. It contains functions for making synchronous and asynchronous HTTP/HTTPS requests, specifying parameters for GET/POST request types, working with response data and creating sessions in which requests share parameters, TCP connections, cookies.
+Tcl/C bindings for [libcurl](https://curl.se/libcurl/) with synchronous and asynchronous HTTP/HTTPS requests, streaming response bodies, sessions and event-driven WebSocket clients.
 
 ## Requirements
 
 - Tcl 8.6 or 9.x headers and stub library (tested with 8.6 and 9.1).
 - [libcurl](https://curl.se/libcurl/) 7.87 or newer with a TLS backend for HTTPS.
+- For WebSockets, install OpenSSL development files (`libcrypto`) and use a libcurl build with the `ws` or `wss` protocol enabled. The ttrek recipe uses curl 8.23.0.
 - A C11 compiler and CMake 3.22.1 or newer.
 
 Supported systems:
@@ -29,7 +30,7 @@ Make sure that the build environment has [cURL development packages](https://cur
 
 ```bash
 sudo apt update
-sudo apt install -y libcurl4-openssl-dev
+sudo apt install -y libcurl4-openssl-dev libssl-dev
 ```
 
 ### Install trequests
@@ -47,9 +48,10 @@ For a custom Tcl installation, set `CMAKE_PREFIX_PATH`, or explicitly set
 Shared builds use Tcl stubs and do not link directly to libtcl. Build separately
 for Tcl 8.6 and Tcl 9; stubs do not make their major-version ABIs interchangeable.
 `-DBUILD_SHARED_LIBS=OFF` produces a static archive for embedding: link the host
-with Tcl and libcurl, call `Trequests_Init`, and register it with `Tcl_StaticPackage`.
+with Tcl, libcurl and (for WebSockets) libcrypto, call `Trequests_Init`, and
+register it with `Tcl_StaticPackage`.
 
-Run the offline options and loopback HTTP tests with:
+Run the offline options and loopback HTTP and WebSocket tests with:
 
 ```bash
 cmake -S . -B build -DTREQUESTS_TESTING_MODE=ON
@@ -60,6 +62,9 @@ ctest --test-dir build --output-on-failure
 `TREQUESTS_TESTING_MODE` exposes diagnostic commands and is off by default.
 `TREQUESTS_NETWORK_TESTS=ON` also enables the existing external-service tests.
 Use `TCL_MEM_DEBUG=ON` only with a matching memory-debug Tcl build.
+The WebSocket tests use Python 3's standard library and the OpenSSL command-line
+tool for a loopback server and a one-day certificate. The extension has no
+runtime dependency on these test tools.
 
 ## TLS and binary data
 
@@ -201,11 +206,6 @@ the body callback releases it. It also exercises binary data, buffering,
 callback errors, cancellation, and request/session destruction during callbacks.
 Build and test separately against Tcl 8.6 and Tcl 9. Static builds continue to
 provide `Trequests_Init`; no OpenAI-specific behavior is part of this extension.
-Release validation: 198 offline tests pass on both Tcl 8.6 and 9.1 (one
-feature-dependent test is skipped); the same suite passes under
-AddressSanitizer/UBSan with leak detection disabled. Static embedding is also
-validated through the OpenAI Tcl client suite.
-The root `ttrek.json` contains the 1.2.0 package recipe.
 
 ### Response handle
 
@@ -268,6 +268,7 @@ A new requests within a session can be created using a session handle returned b
 * **$handle patch url ?option?** - creates PATCH request
 * **$handle delete url ?options?** - creates DELETE request
 * **$handle request method url ?options?** - creates a custom request using the specified HTTP method
+* **$handle websocket url -callback commandPrefix ?options?** - opens a WebSocket in the session
 
 When a session is no longer needed, it should be destroyed:
 
@@ -283,3 +284,109 @@ response bytes unchanged even when the server sets `Content-Encoding: gzip`.
 Both are per-request options, work with synchronous and asynchronous requests,
 and default to the existing behavior (path normalization and content decoding).
 They are useful for object storage, where the path and stored bytes are data.
+
+## WebSocket clients (1.4.0)
+
+`::trequests::websocket url -callback commandPrefix ?options?` returns a handle
+in the `connecting` state. Supply a `ws://` or `wss://` URL and run the Tcl event
+loop. The first `open` event means the handshake succeeded and you can send data.
+The [echo example](examples/websocket.tcl) accepts your own echo server's URL.
+
+```tcl
+package require trequests 1.4
+proc echo {ws event data} {
+    switch -- $event {
+        open  {$ws send text "hello"}
+        text  {puts $data; $ws close}
+        close {set ::done 1}
+        error {puts stderr $data; set ::done 1}
+    }
+}
+set ws [::trequests::websocket ws://127.0.0.1:8080/echo -callback echo]
+try {
+    vwait ::done
+} finally {
+    $ws destroy
+}
+```
+
+### Events
+
+The callback runs as `{*}$commandPrefix $ws $event $data` on Tcl's event loop.
+Keep callbacks short. You may send, close, or destroy the handle in a callback.
+If the callback throws, Tcl's background error handler receives the exception
+and the connection retains its current state.
+Only one terminal event (`close` or `error`) is delivered unless you destroy
+the handle first.
+
+| Event | Data |
+| --- | --- |
+| `open` | Dictionary with `protocol`, the subprotocol selected by the server or an empty string |
+| `text` | One complete message decoded from UTF-8 |
+| `binary` | One complete message as a Tcl byte array |
+| `pong` | Pong payload as a byte array |
+| `close` | Dictionary with `code` and `reason`. Code 1005 indicates no status was provided. |
+| `error` | Error message, also available through `$ws error` |
+
+Fragmented messages are reassembled before delivery. libcurl responds to
+incoming pings automatically.
+
+### Handle commands
+
+| Command | Behavior |
+| --- | --- |
+| `$ws send text string` | Queue a UTF-8 message while open |
+| `$ws send binary bytes` | Queue a byte array while open |
+| `$ws ping ?bytes?` | Queue a ping with up to 125 payload bytes |
+| `$ws buffered_amount` | Return the number of payload bytes waiting to be written |
+| `$ws state` | Return `connecting`, `open`, `closing`, `closed` or `error` |
+| `$ws error` | Return the error message, or an empty string |
+| `$ws close ?code ?reason??` | Start the closing handshake. The default code is 1000. The optional UTF-8 reason may use up to 123 bytes. |
+| `$ws destroy` | Immediately release the handle and suppress further callbacks |
+
+### Connection options
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `-callback commandPrefix` | Command prefix receiving the handle, event and data | Required |
+| `-headers dict` | Additional HTTP upgrade headers | Empty |
+| `-protocols list` | Offered subprotocols in preference order | Empty |
+| `-timeout_connect ms` | Maximum time to establish the connection and upgrade | 10000 |
+| `-timeout_close ms` | Maximum time to complete the closing handshake | 2000 |
+| `-max_message_size bytes` | Limit for an incoming or outgoing message | 67108864 |
+| `-max_queue_size bytes` | Limit for pending outgoing payloads | 67108864 |
+| `-cafile path` | PEM CA file for verifying a WSS server | libcurl trust store |
+| `-verify boolean` | Check server certificate and hostname | true |
+
+A send that exceeds the queue limit fails immediately. The queue also has a
+limit of 4096 frames. Use `buffered_amount` to throttle producers and retry
+after the event loop has drained the queue. An incoming message that exceeds
+the size limit causes an `error` event.
+
+Use `$session websocket url -callback commandPrefix ?options?` to open a
+WebSocket with the session's cookies, authentication, headers, connection
+timeout and TLS settings. Options on the individual WebSocket override these
+defaults. Set `-callback` on each WebSocket. Destroying a session destroys
+its WebSockets.
+
+Use positive integers for timeouts and size limits. Use `-protocols` for
+subprotocol negotiation. The client reserves the `Upgrade`, `Connection`
+and `Sec-WebSocket-*` headers for the handshake. Each connection uses a fresh
+key. The client validates the upgrade and the server's response to that key
+before delivering `open`. WebSocket extensions are unsupported.
+
+### Checking availability
+
+CMake checks for libcurl's WebSocket API and OpenSSL's cryptography library
+by default. To build only the HTTP client,
+set `-DTREQUESTS_WEBSOCKETS=OFF`. The library loaded at runtime must also
+support the requested protocol. Check both before using WSS.
+
+```tcl
+if {![::trequests::pkgconfig get websockets] || "wss" ni [::trequests::curl_version protocols]} {
+    error "This installation cannot open WSS connections"
+}
+```
+
+Attempting to use an unavailable protocol raises the Tcl error code
+`{TREQUESTS WEBSOCKET UNSUPPORTED}`. HTTP requests remain available.
