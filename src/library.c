@@ -10,6 +10,7 @@
 #include "treqRequest.h"
 #include "treqPool.h"
 #include "treqRequestAuth.h"
+#include "treqWebSocket.h"
 
 typedef struct treq_optionCommonType {
     const char *name;
@@ -292,7 +293,7 @@ done:
 // It can compare keys in a case-insensitive manner. But it will work only for
 // ascii keys. We use this functionality for headers and expect there
 // to be only ascii keys.
-static Tcl_Obj *treq_MergeDicts(Tcl_Obj *dict1, Tcl_Obj *dict2, int case_insensitive) {
+Tcl_Obj *treq_MergeDicts(Tcl_Obj *dict1, Tcl_Obj *dict2, int case_insensitive) {
 
     DBG2(printf("enter; dict1: %p dict2: %p", (void *)dict1, (void *)dict2));
 
@@ -1316,7 +1317,7 @@ wrongNumArgs:
     }
 
     enum commands {
-        cmdRequest, cmdCustomRequest, cmdDestroy
+        cmdRequest, cmdCustomRequest, cmdWebSocket, cmdDestroy
     };
 
     static const struct {
@@ -1331,6 +1332,7 @@ wrongNumArgs:
         { "patch",   cmdRequest,       TREQ_METHOD_PATCH  },
         { "delete",  cmdRequest,       TREQ_METHOD_DELETE },
         { "request", cmdCustomRequest, TREQ_METHOD_CUSTOM },
+        { "websocket", cmdWebSocket,   0                  },
         { "destroy", cmdDestroy,       0                  },
         { NULL }
     };
@@ -1343,6 +1345,8 @@ wrongNumArgs:
     int rc = TCL_OK;
 
     switch (commands[idx].cmd) {
+    case cmdWebSocket:
+        return treq_WebSocketCmd(session, interp, objc - 1, objv + 1);
     case cmdDestroy:
         DBG2(printf("destroy session"));
         if (objc != 2) {
@@ -1671,6 +1675,7 @@ int Trequests_Init(Tcl_Interp *interp) {
     Tcl_CreateNamespace(interp, "::trequests", NULL, NULL);
     Tcl_CreateNamespace(interp, "::trequests::session", NULL, NULL);
     Tcl_CreateNamespace(interp, "::trequests::request", NULL, NULL);
+    Tcl_CreateNamespace(interp, "::trequests::websocket", NULL, NULL);
 
     Tcl_CreateObjCommand(interp, "::trequests::request", treq_RequestCmd,
         NULL, NULL);
@@ -1694,6 +1699,7 @@ int Trequests_Init(Tcl_Interp *interp) {
         INT2PTR((treq_RequestMethodType)TREQ_METHOD_DELETE), NULL);
 
     Tcl_CreateObjCommand(interp, "::trequests::session", treq_SessionCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::trequests::websocket", treq_WebSocketCmd, NULL, NULL);
 
     Tcl_CreateObjCommand(interp, "::trequests::curl_version", treq_CurlVersionCmd, NULL, NULL);
 

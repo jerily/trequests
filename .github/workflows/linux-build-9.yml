@@ -8,12 +8,23 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
 
       - name: Setup Environment
         run: |
-          sudo apt-get install cmake libcurl4-openssl-dev
+          sudo apt-get install -y cmake libssl-dev openssl python3
+
+      - name: Build libcurl with WS and WSS
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 -O https://curl.se/download/curl-8.23.0.tar.gz
+          echo 'e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49  curl-8.23.0.tar.gz' | sha256sum --check
+          tar -xzf curl-8.23.0.tar.gz
+          cd curl-8.23.0
+          ./configure --prefix="$HOME/root" --with-openssl --enable-websockets --without-libpsl --disable-static
+          make -j"$(nproc)"
+          make install
 
       - name: Checkout Tcl
         uses: actions/checkout@v4
@@ -52,7 +63,7 @@ jobs:
         run: |
           mkdir build
           cd build
-          cmake .. -DCMAKE_INSTALL_PREFIX=$HOME/root -DCMAKE_PREFIX_PATH=$HOME/root -DTCL_INCLUDE_DIR=$HOME/root/include -DTCL_LIBRARY_DIR=$HOME/root/lib -DTREQUESTS_TESTING_MODE=ON
+          cmake .. -DCMAKE_INSTALL_PREFIX=$HOME/root -DCMAKE_PREFIX_PATH=$HOME/root -DTCL_INCLUDE_DIR=$HOME/root/include -DTCL_LIBRARY_DIR=$HOME/root/lib -DTREQUESTS_TESTING_MODE=ON -DCURL_LIBRARY="$HOME/root/lib/libcurl.so" -DCURL_INCLUDE_DIR="$HOME/root/include"
       - name: Build
         working-directory: build
         run: |
@@ -63,10 +74,19 @@ jobs:
       - name: Run Tests
         working-directory: build
         run: |
-          make test || {
-            echo "::error::Failure during Test"
-            exit 1
+          TCLLIBPATH="$PWD" "$HOME/root/bin/tclsh9.1" <<'TCL'
+          if {[catch {
+              package require trequests
+              set protocols [trequests::curl_version protocols]
+              if {![trequests::pkgconfig get websockets] || "ws" ni $protocols || "wss" ni $protocols} {
+                  error "WebSocket support missing in the test build"
+              }
+          } message]} {
+              puts stderr $message
+              exit 1
           }
+          TCL
+          ctest --output-on-failure
       - name: Test-Drive Installation
         working-directory: build
         run: |

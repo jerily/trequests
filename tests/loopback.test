@@ -44,7 +44,7 @@ try {
             try {lappend out [$r content]} finally {$r destroy}
         }
         set out
-    } -result {/path/b /path/a/../b /path/a/../b}
+    } -cleanup {unset -nocomplain out opts r} -result {/path/b /path/a/../b /path/a/../b}
     test encoded-body-1 {content decoding can be disabled for stored gzip bytes} -body {
         set bytes [binary format H* 00ff80]
         set out {}

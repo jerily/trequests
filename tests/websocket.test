@@ -1,0 +1,353 @@
+# Copyright Jerily LTD. All Rights Reserved.
+# SPDX-License-Identifier: MIT
+
+package require tcltest
+package require trequests 1.4
+
+namespace eval ::wsTest {
+    variable handles {}
+    variable events
+    variable server {}
+    variable proxy [array get ::env no_proxy]
+    variable upperProxy [array get ::env NO_PROXY]
+    variable available [expr {[::trequests::pkgconfig get websockets] &&
+        "ws" in [::trequests::curl_version protocols]}]
+    ::tcltest::testConstraint ws $available
+    ::tcltest::testConstraint wss [expr {$available && "wss" in [::trequests::curl_version protocols]}]
+    ::tcltest::testConstraint noWs [expr {!$available}]
+
+    proc collect {tag ws event data} {
+        variable events
+        lappend events($ws) [list $tag $event $data]
+    }
+
+    # Each wait has an independent deadline, even when the expected event never arrives.
+    proc take {ws expected} {
+        variable events
+        if {![info exists events($ws)] || ![llength $events($ws)]} {
+            set timeout [after 5000 [list ::wsTest::collect test $ws timeout {}]]
+            try {vwait ::wsTest::events($ws)} finally {after cancel $timeout}
+        }
+        lassign [lindex $events($ws) 0] tag event data
+        set events($ws) [lrange $events($ws) 1 end]
+        if {$tag ne "test" || $event ne $expected} {
+            error "expected $expected, got $event [string range $data 0 120]"
+        }
+        return $data
+    }
+
+    proc connect {path args} {
+        variable handles
+        variable url
+        if {[string index $path 0] eq "/"} {set path $url$path}
+        set ws [::trequests::websocket $path -callback {::wsTest::collect test} {*}$args]
+        lappend handles $ws
+        return $ws
+    }
+
+    proc cleanup {} {
+        variable handles
+        variable events
+        foreach handle $handles {
+            if {[llength [info commands $handle]]} {$handle destroy}
+        }
+        set handles {}
+        array unset events
+    }
+
+    proc check {name description script result {constraint ws}} {
+        ::tcltest::test websocket-$name $description -constraints $constraint \
+            -body [list apply [list {} $script ::wsTest]] -result $result -cleanup ::wsTest::cleanup
+    }
+}
+
+try {
+    if {$::wsTest::available} {
+        set ::env(NO_PROXY) 127.0.0.1,localhost
+        set ::env(no_proxy) 127.0.0.1,localhost
+        set ::wsTest::server [open [list | python3 [file join [file dirname [info script]] fixtures websocket-server.py]] r+]
+        if {[gets $::wsTest::server ::wsTest::ports] < 0 || [gets $::wsTest::server ::wsTest::cert] < 0} {
+            error "could not start the WebSocket server (requires python3 and openssl)"
+        }
+        set ::wsTest::url ws://127.0.0.1:[lindex $::wsTest::ports 0]
+        set ::wsTest::tls wss://127.0.0.1:[lindex $::wsTest::ports 1]
+    }
+
+    ::wsTest::check unavailable {HTTP-only libcurl reports a specific unsupported error} {
+        catch {::trequests::websocket ws://127.0.0.1/ -callback callback} message opts
+        dict get $opts -errorcode
+    } {TREQUESTS WEBSOCKET UNSUPPORTED} noWs
+
+    ::wsTest::check validation {Reject invalid URL, callback, options and header injection} {
+        variable url
+        list [catch {::trequests::websocket $url}] \
+            [catch {::trequests::websocket $url -callback {}}] \
+            [catch {connect http://127.0.0.1/}] \
+            [catch {connect / -timeout_connect -1}] \
+            [catch {connect / -max_message_size -1}] \
+            [catch {connect / -headers [list X-Test "a\r\nX-Test: b"]}] \
+            [catch {connect / -headers {Sec-WebSocket-Key reserved}}] \
+            [catch {connect / -protocols {"bad token"}}]
+    } {1 1 1 1 1 1 1 1}
+
+    ::wsTest::check lifecycle {Upgrade, send UTF-8 including NUL, and close gracefully} {
+        set ws [connect /echo]
+        set initial [$ws state]
+        set early [catch {$ws send text too-soon}]
+        take $ws open
+        set ready [$ws state]
+        set text "Hi\x00 \u00e9 \u20ac [encoding convertfrom utf-8 [binary format H* f09f8cb1]]"
+        $ws send text $text
+        set match [expr {[take $ws text] eq $text}]
+        $ws close 4000 "OK \u20ac"
+        set closing [$ws state]
+        set late [catch {$ws send text too-late}]
+        set result [take $ws close]
+        list $initial $early $ready $match $closing $late [dict get $result code] \
+            [dict get $result reason] [$ws state] [$ws error] [$ws buffered_amount]
+    } [list connecting 1 open 1 closing 1 4000 "OK \u20ac" closed {} 0]
+
+    ::wsTest::check binary {Byte arrays, empty messages and control frames retain order} {
+        set ws [connect /echo]
+        take $ws open
+        set bytes [binary format H* 00ff0080]
+        $ws send binary $bytes
+        $ws send text {}
+        $ws ping $bytes
+        $ws send binary {}
+        list [binary encode hex [take $ws binary]] [take $ws text] \
+            [binary encode hex [take $ws pong]] [take $ws binary]
+    } {00ff0080 {} 00ff0080 {}}
+
+    ::wsTest::check fragmented {Interleaved ping and fragmented text and binary messages} {
+        set ws [connect /fragment]
+        take $ws open
+        list [take $ws text] [binary encode hex [take $ws binary]]
+    } [list "a\u20acb" 00ff80]
+
+    ::wsTest::check large {Repeated partial reads and large outgoing messages preserve boundaries} {
+        set ws [connect /echo]
+        take $ws open
+        set value [string repeat "large \u20ac " 100000]
+        $ws send text $value
+        $ws send text next
+        set match [expr {[take $ws text] eq $value}]
+        list $match [take $ws text] [$ws buffered_amount]
+    } {1 next 0}
+
+    ::wsTest::check queue {Queue and control limits reject messages without breaking the socket} {
+        set ws [connect /echo -max_queue_size 32]
+        take $ws open
+        set bad [list [catch {$ws send binary [string repeat a 33]}] \
+            [catch {$ws ping [string repeat a 126]}] [catch {$ws close 1006}] \
+            [catch {$ws close 1000 [string repeat a 124]}]]
+        $ws send text still-open
+        list $bad [take $ws text]
+    } {{1 1 1 1} still-open}
+
+    ::wsTest::check inbound-limit {Count the total bytes across fragments} {
+        set ws [connect /fragment -max_message_size 4]
+        take $ws open
+        set message [take $ws error]
+        list [$ws state] [expr {$message ne "" && [$ws error] eq $message}]
+    } {error 1}
+
+    ::wsTest::check backpressure {Account for queued UTF-8 bytes and recover after draining} {
+        set ws [connect /echo -max_queue_size 8]
+        take $ws open
+        $ws send text "\u20ac\u20ac"
+        set buffered [$ws buffered_amount]
+        set rejected [catch {$ws send text "\u20ac"}]
+        set first [take $ws text]
+        $ws send text "\u20ac"
+        list $buffered $rejected $first [take $ws text] [$ws buffered_amount]
+    } [list 6 1 "\u20ac\u20ac" "\u20ac" 0]
+
+    ::wsTest::check peer-close {Peer close carries the code and UTF-8 reason} {
+        set ws [connect /close]
+        take $ws open
+        set close [take $ws close]
+        list [$ws state] [dict get $close code] [dict get $close reason]
+    } [list closed 4001 "bye \u20ac"]
+
+    ::wsTest::check noack {Peer that ignores the closing handshake is bounded} {
+        set ws [connect /noack -timeout_close 100]
+        take $ws open
+        $ws close
+        take $ws error
+        $ws state
+    } error
+
+    ::wsTest::check protocol {The server can select an offered subprotocol} {
+        set ws [connect /protocol -protocols {one two}]
+        dict get [take $ws open] protocol
+    } two
+
+    ::wsTest::check key {Use one fresh nonce per connection and accept a token list in Connection} {
+        set a [connect /key]
+        set b [connect /key]
+        take $a open
+        take $b open
+        expr {[take $a text] ne [take $b text]}
+    } 1
+
+    ::wsTest::check handshake {Require a valid challenge response and upgrade, reject unsolicited extensions} {
+        set result {}
+        foreach path {/badaccept /missingupgrade /missingconnection /extension} {
+            set ws [connect $path]
+            take $ws error
+            lappend result [$ws state]
+        }
+        set result
+    } {error error error error}
+
+    ::wsTest::check upgrade-error {Reject HTTP errors and unoffered subprotocols, time out a hung upgrade} {
+        set result {}
+        foreach path {/reject /unexpected /stall} {
+            set ws [connect $path -timeout_connect 300]
+            set message [take $ws error]
+            lappend result [$ws state] [expr {$message ne "" && [$ws error] eq $message}]
+        }
+        set result
+    } {error 1 error 1 error 1}
+
+    ::wsTest::check transport-error {Invalid UTF-8, broken close and unexpected EOF are terminal errors} {
+        set result {}
+        foreach path {/invalid /badclose /disconnect} {
+            set ws [connect $path]
+            take $ws open
+            take $ws error
+            lappend result [$ws state]
+        }
+        set result
+    } {error error error}
+
+    ::wsTest::check session {Inherit and override session headers, destroy session with live handles} {
+        variable url
+        variable handles
+        set session [::trequests::session -headers {X-Test inherited}]
+        lappend handles $session
+        set a [$session websocket $url/headers -callback {::wsTest::collect test}]
+        set b [$session websocket $url/headers -callback {::wsTest::collect test} -headers {X-Test override}]
+        take $a open
+        take $b open
+        set result [list [take $a text] [take $b text]]
+        $session destroy
+        list $result [info commands $a] [info commands $b]
+    } {{inherited override} {} {}}
+
+    ::wsTest::check cookies {An HTTP session cookie reaches only that session's WebSockets} {
+        variable url
+        variable handles
+        set session [::trequests::session]
+        lappend handles $session
+        set http [string replace $url 0 1 http]
+        set r [$session get $http/http -timeout 2000]
+        $r destroy
+        set shared [$session websocket $url/cookies -callback {::wsTest::collect test}]
+        set other [connect /cookies]
+        take $shared open
+        take $other open
+        list [take $shared text] [take $other text]
+    } {fixture=ok missing}
+
+    ::wsTest::check concurrent {Asynchronous HTTP requests run alongside open WebSockets} {
+        variable url
+        variable handles
+        set ws [connect /echo]
+        take $ws open
+        set http [string replace $url 0 1 http]
+        set r [::trequests::get $http/http -async -timeout 2000 \
+            -callback {apply {{r} {::wsTest::collect test $r http [$r content]}}}]
+        lappend handles $r
+        $ws send text hello
+        list [take $r http] [take $ws text]
+    } {ok hello}
+
+    ::wsTest::check destroy {Destroy during a callback suppresses already queued events} {
+        variable url
+        variable handles
+        variable events
+        set ws [::trequests::websocket $url/burst -callback {apply {{ws event data} {
+            ::wsTest::collect test $ws $event $data
+            if {$event eq "text"} {$ws destroy}
+        }}}]
+        lappend handles $ws
+        take $ws open
+        set first [take $ws text]
+        update
+        list $first [info commands $ws] $events($ws)
+    } {first {} {}}
+
+    ::wsTest::check destroy-connecting {A pending upgrade can be destroyed without a callback} {
+        variable events
+        set ws [connect /stall]
+        $ws destroy
+        update
+        list [info commands $ws] [info exists events($ws)]
+    } {{} 0}
+
+    ::wsTest::check destroy-session {Destroy the owning session in a message callback} {
+        variable url
+        variable handles
+        variable events
+        set session [::trequests::session]
+        lappend handles $session
+        set callback [list apply {{session ws event data} {
+            ::wsTest::collect test $ws $event $data
+            if {$event eq "text"} {$session destroy}
+        }} $session]
+        set ws [$session websocket $url/burst -callback $callback]
+        take $ws open
+        set first [take $ws text]
+        update
+        list $first [info commands $session] [info commands $ws] $events($ws)
+    } {first {} {} {}}
+
+    ::wsTest::check delete-trace {Deleting a socket may also delete the owning session} {
+        variable url
+        variable handles
+        set session [::trequests::session]
+        lappend handles $session
+        set ws [$session websocket $url/echo -callback {::wsTest::collect test}]
+        set sibling [$session websocket $url/echo -callback {::wsTest::collect test}]
+        take $ws open
+        trace add command $ws delete [list apply {{owner args} {$owner destroy}} $session]
+        $ws destroy
+        list [info commands $session] [info commands $ws] [info commands $sibling]
+    } {{} {} {}}
+
+    ::wsTest::check callback-error {Callback exceptions reach the background handler without ending the connection} {
+        variable url
+        variable handles
+        set previous [interp bgerror {}]
+        interp bgerror {} {apply {{message options} {::wsTest::collect test bg error $message}}}
+        try {
+            set ws [::trequests::websocket $url/burst -callback {apply {{ws event data} {
+                if {$event eq "text" && $data eq "first"} {error "failed first"}
+                ::wsTest::collect test $ws $event $data
+            }}}]
+            lappend handles $ws
+            take $ws open
+            list [take bg error] [take $ws text] [$ws state]
+        } finally {interp bgerror {} $previous}
+    } {{failed first} second open}
+
+    ::wsTest::check tls {Verify the server by default and accept a trusted local certificate} {
+        variable tls
+        variable cert
+        set untrusted [connect $tls/echo]
+        take $untrusted error
+        set ws [connect $tls/echo -cafile $cert]
+        take $ws open
+        $ws send text secure
+        list [$untrusted state] [take $ws text]
+    } {error secure} wss
+} finally {
+    unset -nocomplain ::env(NO_PROXY) ::env(no_proxy)
+    array set ::env $::wsTest::proxy
+    array set ::env $::wsTest::upperProxy
+    if {$::wsTest::server ne ""} {close $::wsTest::server}
+    namespace delete ::wsTest
+}
+::tcltest::cleanupTests
